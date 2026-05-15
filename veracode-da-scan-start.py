@@ -2,20 +2,12 @@ import sys
 import requests
 import getopt
 import json
-from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
-
-from veracode_api_signing.credentials import get_credentials
-
-api_base = "https://api.veracode.{instance}/"
-headers = {
-    "User-Agent": "Dynamic Analysis API Example Client",
-    "Content-Type": "application/json"
-}
+from utils import find_exact_match
 
 
 def print_help(status):
     """Prints command line options and exits"""
-    print("""veracode-da-scan-start.py -n <scan_name> -s <when_to_scan> [-d] [-b start_date] [-e end_date] [-t recurrence_type] [-a schedule_end_after] [-i recurrence_interval] [-w day_of_week] [-l length] [-u unit]
+    print("""veracode-da-scan-start.py -n <scan_name> -s <when_to_scan> [-d] [-b start_date] [-e end_date] [-t recurrence_type] [-a schedule_end_after] [-i recurrence_interval] [-w day_of_week] [-l length] [-u unit] [--api {was|dae}]
         Starts a scan for a DAST scan named <scan_name>
         -n: scan name (required)
         -s: when the scan should start - now, once, or scheduled (required)
@@ -28,74 +20,82 @@ def print_help(status):
         -l: scan duration length (default: 1)
         -u: scan duration unit (default: DAY)
         -d: verbose/debug output
+        --api: API backend to use - was or dae (default: was)
 """)
     sys.exit(status)
 
-def find_exact_match(scan_list, scan_name):
-    for index in range(len(scan_list)):
-        if scan_list[index]["name"] == scan_name:
-            return index    
-    return -1
+def start_scan(scan_name, schedule, verbose, action, client, api_type):
+    if api_type == "was":
+        resource_type = "scan"
+        collection = "analyses"
+        id_field = "analysis_id"
+    elif api_type == "dae":
+        resource_type = "target"
+        collection = "targets"
+        id_field = "target_id"
+    else:
+        raise ValueError(f"Unknown API type: {api_type}")
 
-def start_scan(scan_name, schedule, verbose, action):
-    path = f"{api_base}was/configservice/v1/analyses?name={scan_name}"
-    response = requests.get(path, auth=RequestsAuthPluginVeracodeHMAC(), headers=headers)
-    data = response.json()
+    data = client.query_resource(resource_type, {"name": scan_name})
 
     if verbose:
         print(data)
 
-    if response.status_code != 200:
-        print(f"API error: {response.status_code}")
-        print(data)
-        sys.exit(1)
-
     print(f"Starting scan for {scan_name}")
 
-    if len(data["_embedded"]["analyses"]) > 1:
+    if len(data["_embedded"][collection]) > 1:
         print(f"Warning - multiple applications found for {scan_name}")
         print("Looking for exact match: ")
-        selectedIndex = find_exact_match(data["_embedded"]["analyses"], scan_name)        
-        if selectedIndex < 0:
+        selected_index = find_exact_match(data["_embedded"][collection], scan_name)
+        if selected_index < 0:
             print(f"No scan named {scan_name} found.")
             sys.exit(0)
-    elif len(data["_embedded"]["analyses"]) == 0:
+    elif len(data["_embedded"][collection]) == 0:
         print(f"No scan named {scan_name} found.")
         sys.exit(0)
     else:
         print("Scan found")
-        selectedIndex = 0        
+        selected_index = 0
 
-    matched_scan_name = data["_embedded"]["analyses"][selectedIndex]["name"]
-    analysis_id = data["_embedded"]["analyses"][selectedIndex]["analysis_id"]
-    
+    matched_scan_name = data["_embedded"][collection][selected_index]["name"]
+    analysis_id = data["_embedded"][collection][selected_index][id_field]
+
     print(f"Starting Dynamic Analysis with analysis id '{analysis_id}' and scan name '{matched_scan_name}' for search term '{scan_name}'")
-                                           
-    scan_request = r'''
+
+    if api_type == "was":
+        scan_request = r'''
     {
-        "name": "{matched_scan_name}", 
+        "name": "{matched_scan_name}",
         "schedule": {
             {schedule}
         }
     }'''
-    scan_request = scan_request.replace("{matched_scan_name}", matched_scan_name, 1)
-    scan_request = scan_request.replace("{schedule}", schedule, 2)
+        scan_request = scan_request.replace("{matched_scan_name}", matched_scan_name, 1)
+        scan_request = scan_request.replace("{schedule}", schedule, 2)
 
-    if verbose:
-        print(scan_request)
-    
-    scan_path = f"{api_base}was/configservice/v1/analyses/{analysis_id}?method=PATCH"
-    response = requests.put(scan_path, auth=RequestsAuthPluginVeracodeHMAC(), headers=headers, json=json.loads(scan_request))
+        if verbose:
+            print(scan_request)
 
-    if verbose:
-        print(f"status code {response.status_code}")
-    if response.status_code == 204:
+        result = client.update_resource("scan", analysis_id, json.loads(scan_request))
+
+        if verbose:
+            print(f"status code {result['code']}")
+        if result['code'] == 204:
+            print(f"Successfully {action} for {matched_scan_name}.")
+        else:
+            print(f"Unable to start DAST scan: {result['code']}")
+            if 'error' in result:
+                print(result['error'])
+    elif api_type == "dae":
+        schedule_dict = json.loads("{" + schedule + "}")
+        if verbose:
+            print(json.dumps({"id": analysis_id, "schedule": schedule_dict}))
+
+        result = client.start_analysis_run(analysis_id, schedule_dict)
+
+        if verbose:
+            print(f"Response: {json.dumps(result)}")
         print(f"Successfully {action} for {matched_scan_name}.")
-    else:
-        print(f"Unable to start DAST scan: {response.status_code}")
-        body = response.json()
-        if body:
-            print(body)
 
 def get_schedule_parameter_value(schedule, start_date, end_date, recurrence_type, schedule_end_after, recurrence_interval, day_of_week, length, unit):
     schedule_string = ""
@@ -140,19 +140,13 @@ def get_schedule_action(schedule):
         return "set up scan schedule"
     return ""
 
-def update_api_base():
-    global api_base
-    api_key_id, api_key_secret = get_credentials()
-    if api_key_id.startswith("vera01"):
-        api_base = api_base.replace("{instance}", "eu", 1)
-    else:
-        api_base = api_base.replace("{instance}", "com", 1)
 
 def main(argv):
     """Simple command line support for creating, deleting, and listing DA scanner variables"""
     try:
         verbose = False
         scan_name = ""
+        schedule = ""
         start_date = ""
         end_date = ""
         recurrence_type = "WEEKLY"
@@ -161,11 +155,12 @@ def main(argv):
         day_of_week = "FRIDAY"
         length = 1
         unit = "DAY"
+        api_type = "was"
 
-        opts, args = getopt.getopt(argv, "hdn:s:b:e:t:a:i:w:l:u",
+        opts, _ = getopt.getopt(argv, "hdn:s:b:e:t:a:i:w:l:u",
                                    ["name=", "schedule=", "start_date=", "end_date=",
                                    "recurrence_type=", "schedule_end_after=", "recurrence_interval=",
-                                   "day_of_week=", "length=", "unit="])
+                                   "day_of_week=", "length=", "unit=", "api="])
         for opt, arg in opts:
             if opt == '-h':
                 print_help(0)
@@ -191,13 +186,21 @@ def main(argv):
                 length=arg
             if opt in ('-u', '--unit'):
                 unit=arg
+            if opt == '--api':
+                api_type=arg
 
-        update_api_base()
+        from veracode_api_client import get_api_client
+        client = get_api_client(api_type, verbose=verbose)
+
         if scan_name:
-            start_scan(scan_name, get_schedule_parameter_value(schedule, 
-                start_date, end_date, recurrence_type, schedule_end_after, 
-                recurrence_interval, day_of_week, length, unit), 
-                verbose, get_schedule_action(schedule))
+            try:
+                start_scan(scan_name, get_schedule_parameter_value(schedule,
+                    start_date, end_date, recurrence_type, schedule_end_after,
+                    recurrence_interval, day_of_week, length, unit),
+                    verbose, get_schedule_action(schedule), client, api_type)
+            except NotImplementedError as e:
+                print(f"Operation not supported with {api_type} API: {e}")
+                sys.exit(1)
         else:
             print_help(1)
 
